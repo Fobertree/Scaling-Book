@@ -1,0 +1,65 @@
+\section{Question 1: [int8 matmul]: Say we want to do the matmul 
+$X[B,D] \cdot _D Y[D,F] \to Z[B,F]$ in int8 precision (1 byte per parameter) instead of bfloat16 (2 bytes per parameter) since TPUs/GPUs can do matmuls faster in lower precision.}
+
+\subsection{How many bytes need to be loaded from memory? How many need to be written back to memory?}
+
+$1$ byte per element. $BD + DF$ bytes read/loaded from memory, $BF$ written to memory.
+
+\subsection{How many total OPs are performed?}
+
+$2BDF-BF$ FLOPs. We get $BF(2D-1)\approx 2BDF$. We directly have $BDF$ multiplications. Our output matrix dimension is $B\times F$. Each element has own element, plus $D-1$ other elements, contributing $BF(D-1)$ FLOPs.
+
+\subsection{What is the arithmetic intensity?}
+
+\[\text{Intensity}(\cdot) = \frac{\text{Total Flops}}{\text{Total Bytes}}\]
+Plugging in values
+\[\frac{2BDF-BF}{BD+DF + BF}\]
+Ensure we add both reads and write bytes in denominator. Assuming batch size, $B$ is dominated by dimensions ($D,F \gg B$),
+\[\text{Intensity(matmul)} \approx \frac{2BDF-BF}{DF} \approx \frac{2BDF}{DF} \approx 2B\]
+Operating on assupmtions of HBM (high bandwidth memory) bandwidth as $8.2e11$ bytes/s and int8 peak OPs/s as $3.94e14$ (about 2x bfloat16), our rule becomes\[B > \text{HBM int8 arithmetic intensity}/2\]
+\[Intensity=\frac{3.94e14}{8.2e11} \approx 480 \approx 2B\]
+This implies that batch size bottlenecks compute if $B>480/2=240$, our algorithm becomes compute-bound rather than memory-bound (e.g. communication-bound, etc.). We refer to this point as the critical arithmetic intensity.
+\subsection{What is a roofline estimate for $T_{math}$ and $T_{comms}$? What are reasonable upper and lower bounds for the runtime of the whole operation?}
+
+\[T_{math}=\frac{\text{Computation FLOPs}}{\text{Accelerator FLOPs/s}}\]
+\[T_{comms} = \frac{\text{Communication Bytes}}{\text{Bandwidth Bytes/s}}\]
+Operating on assupmtions of HBM (high bandwidth memory) bandwidth as $8.2e11$ bytes/s and int8 peak OPs/s as $3.94e14$ (about 2x bfloat16)
+\[T_{math}=\frac{2BDF-BF}{8.2e11}\]
+\[T_{comms} = \frac{BD+DF + BF}{8.2e11}\]
+Lower bound should be $\max(T_{math}, T_{comms})$. Upper bound should be $T_{math}+T_{comms}$
+
+\section{Question 2 [int8 + bf16 matmul]: In practice we often do different weight vs. activation quantization, so we might store our weights in very low precision but keep activations (and compute) in a higher precision. Say we want to quantize our weights in int8 but keep activations (and compute) in bfloat16. At what batch size do we become compute bound? Assume 1.97e14 bfloat16 FLOPs/s.}
+
+Hint: this means specifically $bf16[B, D] * int8[D, F] -> bf16[B, F]$ where $B$ is the “batch size”.\vspace{0.15in}\\
+Bytes read $=2BD+DF+2BF$. FLOPs remains at $BF(2D-1) = 2BDF-BF$. Arithmetic intensity becomes \[\frac{2BDF-BF}{2BD+DF+2BF}\approx 2B\]under $D,F\gg B$ assumptions. This means our rule is $2B > \text{HBM bfloat16 arithmetic intensity} \implies B > \text{HBM bfloat16 arithmetic intensity}/2$
+\[Intensity=\frac{1.97e14}{8.2e11} \approx 240\]
+This implies the threshold for becoming compute-bound becomes:\[2B >240 \implies B > 120\]
+This threshold is half of when we keep all computes to int8
+
+\section{Question 3: Taking the setup from Question 2, make a roofline plot of peak FLOPs/s vs. 
+B for $F=D=4096$ and $F=D=1024$. Use the exact number of bytes loaded, not an approximation.}
+We need to derive critical intensity values for both values. For purposes of simplicity, instead of total FLOPs $=2BDF - DF$, we do:
+\[\text{Total FLOPs} = 2BDF\]
+We note that total bytes is:
+\[\text{Total Bytes} = 2BD + DF + 2BF\]
+In roofline plot we plot intensity metrics based on $\max(T_{math}, T_{comms})$ across batch sizes on x-axis.\vspace{0.15in}\\
+For $T_{math}$,\[T_{math} = \frac{\text{Total FLOPs}}{\text{FLOPs/s}}=\frac{2BDF}{1.97e14}\]
+For $T_{comms}$,\[T_{comms}=\frac{\text{Bytes Read/Write}}{\text{Byte Transmission/s}}=\frac{2BD+DF+2BF}{8.2e11}\]
+For the two cases of $F=D=4096, F=D=1024$, one would linspace the batches as the x-axis and extract y-values as $\max(T_{math}, T_{comms})$ by plugging into functions above
+
+\section{Question 4: What if we wanted to perform $int8[B,D]\cdot_D int8[B,D,F]\to int8[B,F]$ where we imagine having a different matrix for each batch element. What is the arithmetic intensity of this operation?}
+\[Intensity=\frac{\text{Total FLOPs}}{\text{Total Bytes}}\]
+Total FLOPs: There are $BF$ output elements, so we need to calculate the work for each element. For each element:\[y_{b,f}=\sum_{d=0}^{D-1} w_{b,d} x_{b,d,f}\]
+This means for each element, we get $D$ multiplications, and $D-1$ sums.
+Therefore,\[\text{Total FLOPs} = BF(2D-1) \approx 2BDF\]
+Total Bytes: \[\text{Total Bytes} = BD + BDF + BF\]
+Assuming $D,F\gg B$
+\[Intensity=\frac{2BDF}{BD+BDF+BF}\approx\frac{2BDF}{BDF}=2\]
+
+\section{Question 5: Using the spec sheet provided by NVIDIA for the H100 SXM, calculate the batch size at which a bfloat16 matrix multiplication will become compute-bound. Note that the Tensor Core FLOPs numbers are twice the true value since they’re only achievable with structured sparsity.}
+From H100 Spec Sheet, FLOPs/s (FLOPS) is $1979$ teraFLOPS (with sparsity, non-sparse is different), with memory bandwidth of $3.35$ TB/s. Operating under same $D,F \gg B$, we simplify our intensity to get\[Intensity\approx \frac{2BDF}{DF} = 2B\]
+We become compute bound when:
+\[2B > \text{H100 HBM bfloat16 intensity}\]
+Therefore,
+\[2B > \frac{1979}{3.35}\]
+\[B>\frac{1979}{6.7} \approx 295 \implies B_{crit} \approx 295\]
